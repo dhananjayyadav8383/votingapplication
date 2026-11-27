@@ -1,0 +1,6 @@
+{
+  "name": "FaceVote Architecture & Schema Blueprint",
+  "description": "System architecture, Firestore database schema, security rules, and biometric privacy specification for an Android Voting System built with Kotlin, Jetpack Compose, and Firebase.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

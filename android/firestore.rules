@@ -1,0 +1,180 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function userDoc(uid) {
+      return get(/databases/$(database)/documents/users/$(uid));
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.role == 'ADMIN' ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         userDoc(request.auth.uid).data.role == 'ADMIN')
+      );
+    }
+
+    function isVoter() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        userDoc(request.auth.uid).data.role == 'VOTER';
+    }
+
+    function isEnrolledVoter() {
+      return isVoter() && userDoc(request.auth.uid).data.isFaceEnrolled == true;
+    }
+
+    function isVivaDemoResetEnabled() {
+      return exists(/databases/$(database)/documents/app_config/demo_mode) &&
+        get(/databases/$(database)/documents/app_config/demo_mode).data.vivaDemoResetEnabled == true;
+    }
+
+    function deterministicVotePath(electionId) {
+      return /databases/$(database)/documents/votes/$(electionId + '_' + request.auth.uid);
+    }
+
+    function isCastingAtomicVoteFor(electionId) {
+      return isEnrolledVoter()
+        && !exists(deterministicVotePath(electionId))
+        && existsAfter(deterministicVotePath(electionId))
+        && getAfter(deterministicVotePath(electionId)).data.electionId == electionId
+        && getAfter(deterministicVotePath(electionId)).data.uid == request.auth.uid;
+    }
+
+    // -----------------------------------------------------------------------
+    // 1. User Profiles & Role Boundary
+    // -----------------------------------------------------------------------
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isAdmin();
+
+      // Self-registration strictly creates VOTER with isFaceEnrolled == false
+      allow create: if isOwner(uid)
+        && request.resource.data.uid == uid
+        && request.resource.data.role == 'VOTER'
+        && request.resource.data.isFaceEnrolled == false;
+
+      // Admins can manage voter eligibility or reset enrollment;
+      // Voters may mark isFaceEnrolled = true alongside their face_templates/{uid} write,
+      // or reset to false ONLY when vivaDemoResetEnabled == true.
+      allow update: if isAdmin() || (
+        isOwner(uid)
+        && request.resource.data.role == resource.data.role
+        && request.resource.data.uid == resource.data.uid
+        && (
+          (request.resource.data.isFaceEnrolled == true
+            && existsAfter(/databases/$(database)/documents/face_templates/$(uid)))
+          || (isVivaDemoResetEnabled() && request.resource.data.isFaceEnrolled == false)
+        )
+        && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['isFaceEnrolled', 'enrollmentStatus', 'faceTemplateVersion', 'updatedAt'])
+      );
+
+      allow delete: if false;
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. AES-256-GCM Face Embeddings (Write Once per Voter, or Admin Reset)
+    // -----------------------------------------------------------------------
+    match /face_templates/{uid} {
+      allow read: if isOwner(uid) || isAdmin();
+
+      // Voter can write their own encrypted face template ONLY once
+      allow create: if isOwner(uid)
+        && isVoter()
+        && !exists(/databases/$(database)/documents/face_templates/$(uid))
+        && request.resource.data.uid == uid
+        && request.resource.data.templateStatus == 'ACTIVE'
+        && request.resource.data.encryptedEmbedding is string
+        && request.resource.data.iv is string;
+
+      // Voter can only overwrite after an Admin sets templateStatus = 'RESET_PENDING'
+      // (or trigger self-reset ONLY when vivaDemoResetEnabled == true).
+      allow update: if isAdmin() || (
+        isOwner(uid)
+        && isVoter()
+        && request.resource.data.uid == uid
+        && (
+          (resource.data.templateStatus == 'RESET_PENDING'
+            && request.resource.data.templateStatus == 'ACTIVE'
+            && request.resource.data.encryptedEmbedding is string
+            && request.resource.data.iv is string)
+          || (isVivaDemoResetEnabled()
+            && request.resource.data.templateStatus == 'RESET_PENDING'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['templateStatus']))
+        )
+      );
+
+      allow delete: if isAdmin();
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Elections & Candidates (Admin-managed; atomic vote increments only)
+    // -----------------------------------------------------------------------
+    match /elections/{electionId} {
+      allow read: if isSignedIn();
+      allow create, delete: if isAdmin();
+
+      allow update: if isAdmin() || (
+        resource.data.status == 'ACTIVE'
+        && isCastingAtomicVoteFor(electionId)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['totalVotes'])
+        && request.resource.data.totalVotes == resource.data.totalVotes + 1
+      );
+
+      match /candidates/{candidateId} {
+        allow read: if isSignedIn();
+        allow create, delete: if isAdmin();
+
+        allow update: if isAdmin() || (
+          get(/databases/$(database)/documents/elections/$(electionId)).data.status == 'ACTIVE'
+          && isCastingAtomicVoteFor(electionId)
+          && getAfter(deterministicVotePath(electionId)).data.candidateId == candidateId
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['voteCount'])
+          && request.resource.data.voteCount == resource.data.voteCount + 1
+        );
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Deterministic One-Vote Ledger: votes/${electionId}_${userId}
+    // -----------------------------------------------------------------------
+    match /votes/{voteId} {
+      allow read: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+
+      allow create: if isEnrolledVoter()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.electionId is string
+        && request.resource.data.candidateId is string
+        && request.resource.data.receiptCode is string
+        && voteId == (request.resource.data.electionId + '_' + request.auth.uid)
+        && !exists(/databases/$(database)/documents/votes/$(voteId))
+        && get(/databases/$(database)/documents/elections/$(request.resource.data.electionId)).data.status == 'ACTIVE'
+        && exists(/databases/$(database)/documents/elections/$(request.resource.data.electionId)/candidates/$(request.resource.data.candidateId));
+
+      // Votes are permanently immutable in production; demo accounts may delete own vote
+      // ONLY when app_config/demo_mode.vivaDemoResetEnabled == true.
+      allow update: if false;
+      allow delete: if isAdmin() || (
+        isSignedIn() && resource.data.uid == request.auth.uid && isVivaDemoResetEnabled()
+      );
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. Append-Only Audit Logs
+    // -----------------------------------------------------------------------
+    match /audit_logs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isSignedIn() && request.resource.data.actorUid == request.auth.uid;
+      allow update, delete: if false;
+    }
+  }
+}
